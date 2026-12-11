@@ -10,6 +10,8 @@ venv/
 # Phase 0-4 data, images & model checkpoints (never commit large binaries)
 /work_phase0/
 /phase0_artifacts/
+/work_phase1/
+/phase1_artifacts/
 /data/
 /images/
 /outputs/

@@ -1,0 +1,128 @@
+# Configuration for Phase 1 (Direction 1): Distilled Neural Router & Aspect Decomposer
+# Replaces paper275.pdf / submission_task1.py v7/v8 brittle if-elif regex routing
+# with a lightweight Multi-Task DeBERTa-v3 Student distilled from an offline Teacher LLM.
+
+paths:
+  # Override via --phase0-dir on Kaggle (e.g. /kaggle/input/kvasir-vqa-x1-phase0/processed)
+  phase0_processed_dir: "./work_phase0/processed"
+  # Override via --work-dir on Kaggle (e.g. /kaggle/working/phase1_artifacts)
+  work_dir: "./work_phase1"
+  router_data_dir: "router_data"
+  output_dir: "router_deberta_v3"
+
+data:
+  seed: 42
+  # Deduplicate exact (normalized_question, sorted_classes, complexity) pairs in train_sub
+  # so thousands of identical C1 templates do not drown out paraphrases and rare classes.
+  deduplicate_exact: true
+  max_exact_duplicates: 2
+  # Modest upsampling of canonical atomic templates so [MODE: CANONICAL] prompts stay sharp
+  atomic_canonical_upsample: 5
+  # Loss sample weight boost for Teacher hard-negative paraphrases
+  hard_neg_sample_weight: 2.0
+  # Gently upsample ultra-rare question classes in training if fewer than this many rows exist
+  min_class_count_upsample: 300
+
+teacher:
+  # Supported backends:
+  # - "hf_local": Free local 4-bit NF4 Teacher LLM on Kaggle T4 (recommended default)
+  # - "openai_compat": OpenAI-compatible API endpoint (Gemini / OpenRouter / Groq / vLLM)
+  # - "template_only": Deterministic clinical hard-negative generator only (fast CPU/CI test)
+  backend: "hf_local"
+
+  hf_local:
+    # "Qwen/Qwen2.5-7B-Instruct" (~5.5 GB VRAM 4-bit, fast on 1xT4)
+    # Switch to "Qwen/Qwen2.5-14B-Instruct" (~9.5 GB VRAM 4-bit) if using 2xT4 or more time
+    model_name: "Qwen/Qwen2.5-7B-Instruct"
+    load_in_4bit: true
+    bnb_4bit_quant_type: "nf4"
+    bnb_4bit_use_double_quant: true
+    # "auto" selects bfloat16 on Ampere+ and float16 on Tesla T4
+    compute_dtype: "auto"
+    gen_batch_size: 8
+    probe_batch_size: 16
+    max_new_tokens: 256
+    temperature: 0.8
+    top_p: 0.92
+    # Reuse prompt-prefix KV cache across the C binary class probes for ~4-6x speedup
+    use_kv_cache_probing: true
+
+  openai_compat:
+    base_url: "https://openrouter.ai/api/v1"
+    model_name: "qwen/qwen-2.5-32b-instruct"
+    api_key_env: "ROUTER_TEACHER_API_KEY"
+    max_concurrency: 4
+    timeout_s: 60
+
+  generation:
+    target_hard_negatives: 5000
+    paraphrases_per_prompt: 5
+    include_deterministic_seed_traps: true
+    # Stratified quotas matching every v7 failure mode in paper275.pdf / UIT_NEWRON.md
+    trap_quotas:
+      temporal_procedure_trap: 0.25
+      non_polyp_abnormality_trap: 0.20
+      landmark_clinical_trap: 0.20
+      finding_and_rare_class_trap: 0.10
+      multi_aspect_reordered: 0.25
+
+  soft_labeling:
+    enabled: true
+    score_hard_negatives: true
+    # Also score hardest/stratified unique train_sub questions with Teacher LLM logits
+    max_train_samples_to_score: 5000
+    probe_temperature: 1.5
+    # GT-Verified Protective Blending: if Teacher disagrees with GT on a class,
+    # blend (1 - eps) * y_gt + eps * p_T so hallucinations are never distilled
+    protective_blend_eps: 0.15
+    prob_clip_eps: 0.01
+    checkpoint_every: 500
+
+  adversarial_test:
+    # Strictly held-out phrasing bank & seed (0% overlap with train & synthetic paraphrases)
+    seed: 9999
+    size_target: 480
+
+student:
+  # "microsoft/deberta-v3-base" (~184M params, PDF default) or "microsoft/deberta-v3-small" (~44M)
+  model_name: "microsoft/deberta-v3-base"
+  max_length: 128
+  dropout: 0.15
+  # Mean pooling over non-pad tokens handles multi-clause C2/C3 questions reliably
+  pooling: "mean"
+
+training:
+  seed: 42
+  epochs: 4
+  batch_size: 32
+  eval_batch_size: 64
+  learning_rate: 2.0e-5
+  head_learning_rate: 1.0e-4
+  weight_decay: 0.01
+  warmup_ratio: 0.10
+  max_grad_norm: 1.0
+  # "auto" -> bf16 on Ampere+, fp32 on T4 (avoids known DeBERTa-v3 fp16 overflow/NaN bug)
+  precision: "auto"
+  num_workers: 2
+  # Router KD Loss:
+  # L_router = (1 - lambda_r) * L_BCE + lambda_r * T_r^2 * L_KL(p_T || p_S) + gamma * L_CE(comp)
+  lambda_kd: 0.5
+  temperature: 2.0
+  gamma_complexity: 0.3
+  # "bce_only": apply KL strictly on Teacher-scored rows (scientifically honest default)
+  # "gt_smooth": additionally apply mild label-smoothed KL on non-Teacher rows
+  unlabeled_soft_mode: "bce_only"
+  gt_label_smoothing: 0.03
+  # Mild capped pos_weight in BCE so rare classes (e.g. landmark_presence) do not under-predict
+  use_pos_weight: true
+  max_pos_weight: 4.0
+
+evaluation:
+  tune_per_class_thresholds: true
+  threshold_grid_min: 0.15
+  threshold_grid_max: 0.85
+  threshold_grid_step: 0.025
+  default_threshold: 0.5
+  target_adversarial_macro_f1: 0.98
+  target_branch_ordering_error_pct: 0.0
+  target_latency_ms: 5.0
