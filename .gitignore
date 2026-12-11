@@ -8,12 +8,12 @@ venv/
 .ipynb_checkpoints/
 
 # Phase 0-4 data, images & model checkpoints (never commit large binaries)
-work_phase0/
-phase0_artifacts/
-data/
-images/
-outputs/
-checkpoints/
+/work_phase0/
+/phase0_artifacts/
+/data/
+/images/
+/outputs/
+/checkpoints/
 *.parquet
 *.jpg
 *.jpeg
