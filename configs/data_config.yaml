@@ -1,0 +1,74 @@
+# Configuration for Phase 0: Data Hygiene on SimulaMet/Kvasir-VQA-x1
+# Mode: Option A (CANONICAL + NATURAL) for Direction 1 + Direction 2
+
+datasets:
+  qa_repo: "SimulaMet/Kvasir-VQA-x1"
+  image_repo: "SimulaMet-HOST/Kvasir-VQA"
+  image_split: "raw"
+  streaming_images: true  # Streams HF shards to save disk on Kaggle/Colab
+
+paths:
+  # Override via --work-dir on Kaggle (/kaggle/working/kvasir_kd) or Colab (/content/drive/MyDrive/kvasir_kd)
+  work_dir: "./work_phase0"
+  images_dir: "images/original"
+  aug_images_dir: "images/weak_augmented"
+  processed_dir: "processed"
+
+split:
+  seed: 42
+  val_ratio: 0.10
+  eval_subset_per_complexity: 100  # 100 x 3 = 300 stratified fixed eval samples
+
+modes:
+  canonical_tag: "[MODE: CANONICAL]"
+  natural_tag: "[MODE: NATURAL]"
+
+cleaning:
+  # "drop": remove contradictory rows from train_sub (safest, preserves natural phrasing)
+  # "resynthesize": replace contradictory train_sub answers with deterministic clean sentences from original
+  # Note: Official test split is NEVER modified or dropped.
+  contradiction_policy: "drop"
+  check_omissions: true
+  size_lt5_canonical: "<5mm"  # Aligns with pipeline doc (<5mm / 5-10mm / 11-20mm / >20mm)
+
+  question_typos:
+    instrumnets: "instruments"
+    instrumnet: "instrument"
+
+  answer_typos:
+    lower-rigth: "lower-right"
+    upper-rigth: "upper-right"
+    center-rigth: "center-right"
+    "lower - right": "lower-right"
+    "upper - right": "upper-right"
+    "center - right": "center-right"
+    "lower - left": "lower-left"
+    "upper - left": "upper-left"
+    "center - left": "center-left"
+    "lower - center": "lower-center"
+    "upper - center": "upper-center"
+    "center - center": "center"
+
+  paris_canonical:
+    "paris is": "Paris Is"
+    "paris ip": "Paris Ip"
+    "paris iia": "Paris IIa"
+    "paris iib": "Paris IIb"
+    "paris iic": "Paris IIc"
+    "paris iii": "Paris III"
+
+augmentation:
+  seed: 2026
+  num_variants_train: 2   # M=3 views in Phase 2.2 = 1 original + 2 weak-augmented
+  num_variants_val: 2     # For calibration & robustness validation
+  num_variants_test: 2    # Track B (Robustness under Perturbation)
+  jpeg_save_quality: 95
+  # Strict orientation-preserving ranges (NO flip, NO rotation, NO spatial crop)
+  brightness_range: [0.85, 1.15]
+  contrast_range: [0.85, 1.15]
+  color_range: [0.90, 1.12]
+  wb_channel_range: [0.94, 1.06]
+  gaussian_noise_sigma: [3.0, 10.0]
+  blur_prob: 0.65
+  jpeg_artifact_quality: [55, 85]
+  num_workers: 4
