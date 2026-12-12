@@ -114,6 +114,7 @@ def augment_image_safe(
     img: Image.Image,
     seed: int,
     aug_cfg: dict[str, Any] | None = None,
+    apply_jpeg: bool = True,
 ) -> tuple[Image.Image, dict[str, Any]]:
     """Apply orientation-preserving endoscopy perturbations and return (augmented_image, params)."""
     cfg = {**DEFAULT_AUG_CFG, **(aug_cfg or {})}
@@ -148,7 +149,8 @@ def augment_image_safe(
     out = _apply_gaussian_noise(out, noise_sigma, seed=seed ^ 0x9E3779B9)
 
     jpeg_q = rng.randint(int(cfg["jpeg_artifact_quality"][0]), int(cfg["jpeg_artifact_quality"][1]))
-    out = _apply_jpeg_artifact(out, quality=jpeg_q)
+    if apply_jpeg:
+        out = _apply_jpeg_artifact(out, quality=jpeg_q)
 
     assert out.size == orig_size, f"Spatial size mutated ({orig_size} -> {out.size})"
     params = {
@@ -167,6 +169,7 @@ def augment_image_safe(
 def _augment_one_task(
     img_id: str,
     split: str,
+    in_official_test: bool,
     variant_idx: int,
     orig_path: Path,
     aug_path: Path,
@@ -178,6 +181,7 @@ def _augment_one_task(
         return {
             "img_id": img_id,
             "split": split,
+            "in_official_test": in_official_test,
             "variant_idx": variant_idx,
             "orig_path": str(orig_path),
             "aug_path": str(aug_path),
@@ -186,11 +190,13 @@ def _augment_one_task(
             "status": "cached",
         }
     with Image.open(orig_path) as im:
-        aug_im, params = augment_image_safe(im, seed=seed, aug_cfg=aug_cfg)
-    aug_im.save(aug_path, format="JPEG", quality=int(aug_cfg.get("jpeg_save_quality", 95)))
+        # Save once directly at sampled jpeg_quality (55..85) — avoids redundant encode/decode and 2.5x tar bloat
+        aug_im, params = augment_image_safe(im, seed=seed, aug_cfg=aug_cfg, apply_jpeg=False)
+    aug_im.save(aug_path, format="JPEG", quality=int(params["jpeg_quality"]))
     return {
         "img_id": img_id,
         "split": split,
+        "in_official_test": in_official_test,
         "variant_idx": variant_idx,
         "orig_path": str(orig_path),
         "aug_path": str(aug_path),
@@ -207,7 +213,7 @@ def run_safe_augment(
     overwrite: bool = False,
     max_images: int | None = None,
 ) -> dict[str, Any]:
-    """Generate weak orientation-preserving augmented images for all splits in split_manifest.parquet."""
+    """Generate orientation-preserving augmented images with strictly 1 row per (img_id, variant_idx)."""
     import pandas as pd
     from tqdm import tqdm
 
@@ -217,70 +223,58 @@ def run_safe_augment(
     aug_dir.mkdir(parents=True, exist_ok=True)
 
     aug_cfg = cfg["augmentation"]
-    variants_by_split = {
-        "train_sub": int(aug_cfg.get("num_variants_train", 2)),
-        "val_sub": int(aug_cfg.get("num_variants_val", 2)),
-        "test": int(aug_cfg.get("num_variants_test", 2)),
-    }
+    n_vars = int(aug_cfg.get("num_variants_per_image", aug_cfg.get("num_variants_train", 2)))
 
     manifest_path = proc_dir / "split_manifest.parquet"
     if manifest_path.exists():
-        manifest = pd.read_parquet(manifest_path)[["img_id", "split"]].drop_duplicates()
+        m = pd.read_parquet(manifest_path)
+        if "in_official_test" not in m.columns:
+            m["in_official_test"] = m["split"].isin(["test", "test_disjoint"])
+        priority = {"train_sub": 0, "val_sub": 1, "test_disjoint": 2, "test": 3}
+        m["_prio"] = m["split"].map(lambda s: priority.get(str(s), 9))
+        in_test_map = m.groupby("img_id")["in_official_test"].any().to_dict()
+        manifest = m.sort_values("_prio").drop_duplicates("img_id", keep="first")[["img_id", "split"]].copy()
+        manifest["in_official_test"] = manifest["img_id"].map(in_test_map)
     else:
         manifest = pd.DataFrame(
-            [{"img_id": p.stem, "split": "train_sub"} for p in sorted(images_dir.glob("*.jpg"))]
+            [{"img_id": p.stem, "split": "train_sub", "in_official_test": False} for p in sorted(images_dir.glob("*.jpg"))]
         )
 
     if max_images is not None:
         manifest = manifest.head(max_images)
 
-    # Deduplicate (img_id, variant_idx) generation tasks so overlapping splits never race on the same output file
-    img_max_vars: dict[str, int] = {}
-    img_splits: dict[str, list[str]] = {}
-    for img_id, split in zip(manifest["img_id"].astype(str), manifest["split"].astype(str)):
-        n_vars = variants_by_split.get(split, 2)
-        img_max_vars[img_id] = max(img_max_vars.get(img_id, 0), n_vars)
-        img_splits.setdefault(img_id, [])
-        if split not in img_splits[img_id]:
-            img_splits[img_id].append(split)
-
-    tasks: list[tuple[str, str, int, Path, Path]] = []
+    tasks: list[tuple[str, str, bool, int, Path, Path]] = []
     missing_orig = 0
-    for img_id, n_vars in sorted(img_max_vars.items()):
+    for row in manifest.to_dict(orient="records"):
+        img_id = str(row["img_id"])
+        split = str(row["split"])
+        in_test = bool(row["in_official_test"])
         orig_path = images_dir / f"{img_id}.jpg"
         if not orig_path.exists():
             missing_orig += 1
             continue
-        primary_split = img_splits[img_id][0]
         for v in range(1, n_vars + 1):
             aug_path = aug_dir / f"{img_id}_aug{v}.jpg"
-            tasks.append((img_id, primary_split, v, orig_path, aug_path))
+            tasks.append((img_id, split, in_test, v, orig_path, aug_path))
 
-    raw_results: dict[tuple[str, int], dict[str, Any]] = {}
+    rows: list[dict[str, Any]] = []
     num_workers = max(1, int(aug_cfg.get("num_workers", 4)))
     with ThreadPoolExecutor(max_workers=num_workers) as pool:
         futs = [
-            pool.submit(_augment_one_task, iid, sp, v, op, ap, aug_cfg, overwrite)
-            for (iid, sp, v, op, ap) in tasks
+            pool.submit(_augment_one_task, iid, sp, in_t, v, op, ap, aug_cfg, overwrite)
+            for (iid, sp, in_t, v, op, ap) in tasks
         ]
         for fut in tqdm(as_completed(futs), total=len(futs), desc="Generating orientation-safe augmented images"):
-            res = fut.result()
-            raw_results[(res["img_id"], int(res["variant_idx"]))] = res
-
-    rows: list[dict[str, Any]] = []
-    for img_id, splits in sorted(img_splits.items()):
-        for split in splits:
-            for v in range(1, variants_by_split.get(split, 2) + 1):
-                rec = raw_results.get((img_id, v))
-                if rec is not None:
-                    rows.append({**rec, "split": split})
+            rows.append(fut.result())
 
     aug_df = pd.DataFrame(rows).sort_values(["split", "img_id", "variant_idx"]).reset_index(drop=True)
+    assert len(aug_df) == len(aug_df.drop_duplicates(["img_id", "variant_idx"])), "Duplicate (img_id, variant_idx) in aug_manifest!"
     aug_df.to_parquet(proc_dir / "aug_manifest.parquet", index=False)
 
     summary = {
         "aug_images_dir": str(aug_dir),
         "total_augmented_images": len(aug_df),
+        "unique_source_images": int(aug_df["img_id"].nunique()) if len(aug_df) else 0,
         "generated_now": int((aug_df["status"] == "generated").sum()) if len(aug_df) else 0,
         "reused_cached": int((aug_df["status"] == "cached").sum()) if len(aug_df) else 0,
         "missing_originals": missing_orig,

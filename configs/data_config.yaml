@@ -1,4 +1,4 @@
-# Configuration for Phase 0: Data Hygiene on SimulaMet/Kvasir-VQA-x1
+# Configuration for Phase 0 (v2): Data Hygiene on SimulaMet/Kvasir-VQA-x1
 # Mode: Option A (CANONICAL + NATURAL) for Direction 1 + Direction 2
 
 datasets:
@@ -6,9 +6,10 @@ datasets:
   image_repo: "SimulaMet-HOST/Kvasir-VQA"
   image_split: "raw"
   streaming_images: true  # Streams HF shards to save disk on Kaggle/Colab
+  fetch_host_qa: true     # Stream text-only columns from SimulaMet-HOST/Kvasir-VQA to enrich 5-dim context GT
 
 paths:
-  # Override via --work-dir on Kaggle (/kaggle/working/kvasir_kd) or Colab (/content/drive/MyDrive/kvasir_kd)
+  # Override via --work-dir on Kaggle (/kaggle/working/phase0_artifacts)
   work_dir: "./work_phase0"
   images_dir: "images/original"
   aug_images_dir: "images/weak_augmented"
@@ -17,7 +18,8 @@ paths:
 split:
   seed: 42
   val_ratio: 0.10
-  eval_subset_per_complexity: 100  # 100 x 3 = 300 stratified fixed eval samples
+  holdout_overlap_images: 650       # Stratified overlap images held out for strict unseen-image test_disjoint
+  eval_subset_per_complexity: 100   # 100 x 3 = 300 stratified fixed eval samples
 
 modes:
   canonical_tag: "[MODE: CANONICAL]"
@@ -59,10 +61,7 @@ cleaning:
 
 augmentation:
   seed: 2026
-  num_variants_train: 2   # M=3 views in Phase 2.2 = 1 original + 2 weak-augmented
-  num_variants_val: 2     # For calibration & robustness validation
-  num_variants_test: 2    # Track B (Robustness under Perturbation)
-  jpeg_save_quality: 95
+  num_variants_per_image: 2  # M=3 views in Phase 2.2 = 1 original + 2 weak-augmented
   # Strict orientation-preserving ranges (NO flip, NO rotation, NO spatial crop)
   brightness_range: [0.85, 1.15]
   contrast_range: [0.85, 1.15]

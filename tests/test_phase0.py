@@ -220,12 +220,12 @@ def test_decoupled_5dim_context_and_multi_value_canonical() -> None:
 
     assert ctx.loc["img_uc", "has_polyp"] == 0
     assert ctx.loc["img_uc", "has_abnormality"] == 1
-    assert ctx.loc["img_uc", "has_landmark"] == 0
-    assert ctx.loc["img_uc", "has_instrument"] == 0
+    assert ctx.loc["img_uc", "has_landmark"] == -1
+    assert ctx.loc["img_uc", "has_instrument"] == -1
     assert ctx.loc["img_uc", "procedure_type"] == "colonoscopy"
 
-    assert ctx.loc["img_zline", "has_polyp"] == 0
-    assert ctx.loc["img_zline", "has_abnormality"] == 0
+    assert ctx.loc["img_zline", "has_polyp"] == -1
+    assert ctx.loc["img_zline", "has_abnormality"] == -1
     assert ctx.loc["img_zline", "has_landmark"] == 1
     assert ctx.loc["img_zline", "procedure_type"] == "gastroscopy"
 
@@ -394,6 +394,88 @@ def test_end_to_end_phase0_clean_and_augment() -> None:
         assert aug_summary["missing_originals"] == 0
 
 
+def test_v2_fixes_1_to_6() -> None:
+    # Fix #1: "Not all polyps were completely removed" MUST NOT be flagged as contradiction
+    norm = align_and_normalize_original(
+        [
+            {"q": "Have all polyps been removed?", "a": "no"},
+            {"q": "Is there text?", "a": "yes"},
+            {"q": "What type of procedure is the image taken from?", "a": "colonoscopy"},
+        ],
+        ["polyp_removal_status", "text_presence", "procedure_type"],
+    )
+    ans_ok = "Not all polyps were completely removed, text is present in the image, and the image is from a colonoscopy procedure."
+    assert check_row_consistency(norm, ans_ok, check_omissions=True) == []
+    ans_bad = "All polyps have been completely removed, text is present in the image, and the image is from a colonoscopy procedure."
+    assert "contradict:polyp_not_removed_vs_no_residual" in check_row_consistency(norm, ans_bad, check_omissions=True)
+
+    # Fix #2 & #3: 1 unique row per img_id even with overlap + host_qa enrichment + -1 unobserved dims
+    tr_df = pd.DataFrame([
+        {
+            "img_id": "img_ov",
+            "original_clean_json": json.dumps([
+                {"q": "Is there text?", "a": "yes", "question_class": "text_presence"},
+            ]),
+        }
+    ])
+    te_df = pd.DataFrame([
+        {
+            "img_id": "img_ov",
+            "original_clean_json": json.dumps([
+                {"q": "What type of polyp is present?", "a": "Paris IIa", "question_class": "polyp_type"},
+            ]),
+        },
+        {
+            "img_id": "img_te_only",
+            "original_clean_json": json.dumps([
+                {"q": "Are there any anatomical landmarks in the image?", "a": "z-line", "question_class": "landmark_presence"},
+            ]),
+        },
+    ])
+    disjoint_df = te_df[te_df["img_id"] == "img_te_only"].copy()
+    manifest = pd.DataFrame([
+        {"img_id": "img_ov", "split": "train_sub", "in_official_test": True},
+        {"img_id": "img_te_only", "split": "test_disjoint", "in_official_test": True},
+    ])
+    host_qa = pd.DataFrame([
+        {"img_id": "img_ov", "question": "What type of procedure is the image taken from?", "answer": "colonoscopy", "source": "HyperKvasir"},
+    ])
+    ctx = build_image_context_gt(
+        {"train_sub": tr_df, "test": te_df, "test_disjoint": disjoint_df},
+        split_manifest=manifest,
+        host_qa_df=host_qa,
+    ).set_index("img_id")
+    assert len(ctx) == 2
+    assert ctx.loc["img_ov", "split"] == "train_sub"
+    assert bool(ctx.loc["img_ov", "in_official_test"]) is True
+    assert ctx.loc["img_ov", "procedure_type"] == "colonoscopy"
+    assert ctx.loc["img_ov", "has_polyp"] == -1
+    assert ctx.loc["img_te_only", "has_landmark"] == 1
+    assert ctx.loc["img_te_only", "has_instrument"] == -1
+
+    # Fix #4 & #6: aug_manifest strictly deduplicated + single-pass JPEG save
+    cfg = yaml.safe_load(Path("configs/data_config.yaml").read_text(encoding="utf-8"))
+    with tempfile.TemporaryDirectory() as tmp:
+        wd = Path(tmp)
+        (wd / "processed").mkdir(parents=True)
+        (wd / "images/original").mkdir(parents=True)
+        for iid in ("img_ov", "img_te_only"):
+            Image.new("RGB", (64, 64), color=(150, 90, 80)).save(wd / "images/original" / f"{iid}.jpg", "JPEG")
+        pd.DataFrame([
+            {"img_id": "img_ov", "split": "train_sub"},
+            {"img_id": "img_ov", "split": "test"},
+            {"img_id": "img_te_only", "split": "test_disjoint"},
+        ]).to_parquet(wd / "processed/split_manifest.parquet", index=False)
+        summary = run_safe_augment(cfg, wd, overwrite=True)
+        assert summary["total_augmented_images"] == 4
+        assert summary["generated_now"] == 4
+        assert summary["unique_source_images"] == 2
+        aug_m = pd.read_parquet(wd / "processed/aug_manifest.parquet")
+        assert len(aug_m) == 4
+        assert len(aug_m[aug_m["img_id"] == "img_ov"]) == 2
+        assert bool(aug_m[aug_m["img_id"] == "img_ov"]["in_official_test"].iloc[0]) is True
+
+
 if __name__ == "__main__":
     test_typo_unit_and_paris_normalization()
     test_consistency_checker_on_real_kvasir_vqa_x1_examples()
@@ -401,4 +483,5 @@ if __name__ == "__main__":
     test_stratified_group_split_and_leakage_audit()
     test_orientation_preserving_augmentation()
     test_end_to_end_phase0_clean_and_augment()
+    test_v2_fixes_1_to_6()
     print("ALL PHASE 0 TESTS PASSED!")

@@ -91,12 +91,14 @@ _RE_NO_LANDMARK = re.compile(
     r"\bno\b\s+(?!other\b|additional\b|further\b)[^.;,]{0,25}\blandmarks?\b",
     re.I,
 )
-_RE_REMOVED_ALL = re.compile(
+_RE_REMOVED_NEG_CLAIM = re.compile(
     r"\bno\s+(?:residual|remaining)\s+polyp"
-    r"|\ball\s+polyps?\s+(?:have\s+been|were|are)\s+(?:completely\s+)?removed\b"
-    r"|\bpolyps?\s+(?:have\s+been|were)\s+(?:completely\s+)?removed\b"
     r"|\bno\s+polyps?\s+remain"
     r"|\bpolyp\s+removal\s+(?:is\s+)?not\s+(?:applicable|relevant|required|needed)\b",
+    re.I,
+)
+_RE_REMOVED_POS_CLAIM = re.compile(
+    r"\b(?:all\s+)?polyps?\s+(?:have\s+been|were|are)\s+(?:completely\s+)?removed\b",
     re.I,
 )
 _RE_POLYPS_REMAIN = re.compile(
@@ -394,7 +396,10 @@ def check_row_consistency(
                 reasons.append("contradict:text_no_vs_asserted")
 
         elif qc == "polyp_removal_status":
-            if a_low == "no" and _RE_REMOVED_ALL.search(al):
+            if a_low == "no" and (
+                _RE_REMOVED_NEG_CLAIM.search(al)
+                or _has_unnegated_match(al, _RE_REMOVED_POS_CLAIM, window=15)
+            ):
                 reasons.append("contradict:polyp_not_removed_vs_no_residual")
             elif a_low == "yes" and _has_unnegated_match(al, _RE_POLYPS_REMAIN, window=15):
                 reasons.append("contradict:polyp_removed_yes_vs_remains")
@@ -579,78 +584,162 @@ def infer_primary_class(pairs: list[dict[str, str]]) -> str:
     return "normal_other"
 
 
-def build_image_context_gt(df_by_split: dict[str, pd.DataFrame]) -> pd.DataFrame:
-    """Aggregate normalized atomic (q, a) pairs per img_id into the 5-dim context GT table."""
+def build_image_context_gt(
+    df_by_split: dict[str, pd.DataFrame],
+    split_manifest: pd.DataFrame | None = None,
+    host_qa_df: pd.DataFrame | None = None,
+    cfg_clean: dict[str, Any] | None = None,
+) -> pd.DataFrame:
+    """Aggregate normalized atomic (q, a) pairs into EXACTLY 1 unique row per img_id (5-dim GT + observed flags).
+
+    Binary columns (`has_polyp`, `has_abnormality`, `has_landmark`, `has_instrument`) use:
+      1 = observed present, 0 = observed absent, -1 = unobserved (never asked for this image).
+    """
+    img_primary_split: dict[str, str] = {}
+    official_test_ids: set[str] = set()
+
+    if split_manifest is not None and not split_manifest.empty:
+        for row in split_manifest.to_dict(orient="records"):
+            iid = str(row["img_id"])
+            img_primary_split[iid] = str(row["split"])
+            if bool(row.get("in_official_test", row["split"] in {"test", "test_disjoint"})):
+                official_test_ids.add(iid)
+    else:
+        if "test" in df_by_split:
+            official_test_ids = set(df_by_split["test"]["img_id"].astype(str))
+        for sp_name in ("train_sub", "val_sub", "test_disjoint", "test"):
+            if sp_name not in df_by_split:
+                continue
+            for iid in df_by_split[sp_name]["img_id"].astype(str).unique():
+                img_primary_split.setdefault(iid, sp_name)
+
+    img_pairs: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for sp_name, df in df_by_split.items():
+        if sp_name == "test" and "test_disjoint" in df_by_split:
+            continue
+        for img_id, orig_json in zip(df["img_id"].astype(str), df["original_clean_json"]):
+            if img_primary_split.get(img_id) == sp_name:
+                img_pairs[img_id].extend(json.loads(orig_json))
+
+    if "test" in df_by_split:
+        for img_id, orig_json in zip(df_by_split["test"]["img_id"].astype(str), df_by_split["test"]["original_clean_json"]):
+            if img_id not in img_pairs:
+                img_pairs[img_id].extend(json.loads(orig_json))
+
+    if host_qa_df is not None and not host_qa_df.empty:
+        cfg_c = cfg_clean or {}
+        q_typos = cfg_c.get("question_typos", DEFAULT_QUESTION_TYPOS)
+        a_typos = cfg_c.get("answer_typos", DEFAULT_ANSWER_TYPOS)
+        paris_map = cfg_c.get("paris_canonical", DEFAULT_PARIS_CANONICAL)
+        lt5 = cfg_c.get("size_lt5_canonical", "<5mm")
+        for img_id, q, a in zip(host_qa_df["img_id"].astype(str), host_qa_df["question"], host_qa_df["answer"]):
+            if img_id not in img_primary_split:
+                continue
+            q_str, a_str = str(q or "").strip(), str(a or "").strip()
+            if not q_str or not a_str:
+                continue
+            qc = infer_class_from_question(q_str)
+            if qc == "unknown":
+                continue
+            img_pairs[img_id].append(
+                normalize_atomic_pair(
+                    q_str, a_str, qc,
+                    question_typos=q_typos,
+                    answer_typos=a_typos,
+                    paris_map=paris_map,
+                    lt5_canon=lt5,
+                )
+            )
+
     records: list[dict[str, Any]] = []
+    for img_id in sorted(img_primary_split.keys()):
+        pairs = img_pairs.get(img_id, [])
+        has_polyp = has_abnorm = has_landmark = has_instr = 0
+        polyp_obs = abnorm_obs = landmark_obs = instr_obs = False
+        proc_votes: Counter[str] = Counter()
+        obs_classes: set[str] = set()
 
-    for split_name, df in df_by_split.items():
-        img_pairs: dict[str, list[dict[str, str]]] = defaultdict(list)
-        for img_id, orig_json in zip(df["img_id"], df["original_clean_json"]):
-            img_pairs[img_id].extend(json.loads(orig_json))
+        for p in pairs:
+            qc = p["question_class"]
+            al = p["a"].lower().strip()
+            obs_classes.add(qc)
 
-        for img_id, pairs in sorted(img_pairs.items()):
-            has_polyp = 0
-            has_abnorm = 0
-            has_landmark = 0
-            has_instr = 0
-            proc_votes: Counter[str] = Counter()
-            obs_classes: set[str] = set()
-
-            for p in pairs:
-                qc = p["question_class"]
-                al = p["a"].lower().strip()
-                obs_classes.add(qc)
-
-                if qc in {"polyp_type", "polyp_size"} and al not in NEGATIVE_TOKENS:
+            if qc in {"polyp_type", "polyp_size"}:
+                polyp_obs = True
+                if al not in NEGATIVE_TOKENS:
                     has_polyp = 1
-                elif qc == "polyp_count" and (_parse_int(al) or 0) > 0:
+            elif qc == "polyp_count":
+                polyp_obs = True
+                if (_parse_int(al) or 0) > 0:
                     has_polyp = 1
-                elif qc == "polyp_removal_status" and al == "no":
+            elif qc == "polyp_removal_status":
+                polyp_obs = True
+                if al == "no":
                     # "Have all polyps been removed? -> no" confirms polyp tissue remains
                     has_polyp = 1
-                elif qc in {"abnormality_presence", "abnormality_type"} and al not in NEGATIVE_TOKENS:
+            elif qc in {"abnormality_presence", "abnormality_type"}:
+                abnorm_obs = True
+                polyp_obs = True
+                if al not in NEGATIVE_TOKENS:
                     has_abnorm = 1
                     if "polyp" in al:
                         has_polyp = 1
-                elif qc in {"abnormality_location", "abnormality_color"} and al not in NEGATIVE_TOKENS:
+            elif qc in {"abnormality_location", "abnormality_color"}:
+                abnorm_obs = True
+                if al not in NEGATIVE_TOKENS:
                     has_abnorm = 1
-                elif qc == "finding_presence" and al == "yes":
+            elif qc == "finding_presence":
+                abnorm_obs = True
+                polyp_obs = True
+                if al == "yes":
                     has_abnorm = 1
-                elif qc == "finding_count" and (_parse_int(al) or 0) > 0:
+            elif qc == "finding_count":
+                abnorm_obs = True
+                polyp_obs = True
+                if (_parse_int(al) or 0) > 0:
                     has_abnorm = 1
-                elif qc in {"landmark_presence", "landmark_location", "landmark_color"} and al not in NEGATIVE_TOKENS:
+            elif qc in {"landmark_presence", "landmark_location", "landmark_color"}:
+                landmark_obs = True
+                if al not in NEGATIVE_TOKENS:
                     has_landmark = 1
-                elif qc in {"instrument_presence", "instrument_location"} and al not in NEGATIVE_TOKENS:
+            elif qc in {"instrument_presence", "instrument_location"}:
+                instr_obs = True
+                if al not in NEGATIVE_TOKENS:
                     has_instr = 1
-                elif qc == "instrument_count" and (_parse_int(al) or 0) > 0:
+            elif qc == "instrument_count":
+                instr_obs = True
+                if (_parse_int(al) or 0) > 0:
                     has_instr = 1
-                elif qc == "procedure_type":
-                    if "colon" in al:
-                        proc_votes["colonoscopy"] += 1
-                    elif "gastro" in al:
-                        proc_votes["gastroscopy"] += 1
+            elif qc == "procedure_type":
+                if "colon" in al:
+                    proc_votes["colonoscopy"] += 1
+                elif "gastro" in al:
+                    proc_votes["gastroscopy"] += 1
 
-            # A polyp is always an abnormality
-            if has_polyp == 1:
-                has_abnorm = 1
+        if has_polyp == 1:
+            has_abnorm = 1
+            abnorm_obs = True
 
-            procedure_type = proc_votes.most_common(1)[0][0] if proc_votes else "unknown"
-            records.append(
-                {
-                    "img_id": img_id,
-                    "split": split_name,
-                    "has_polyp": has_polyp,
-                    "has_abnormality": has_abnorm,
-                    "has_landmark": has_landmark,
-                    "has_instrument": has_instr,
-                    "procedure_type": procedure_type,
-                    "primary_class": infer_primary_class(pairs),
-                    "n_atomic_pairs": len(pairs),
-                    "observed_classes": sorted(obs_classes),
-                }
-            )
+        procedure_type = proc_votes.most_common(1)[0][0] if proc_votes else "unknown"
+        records.append(
+            {
+                "img_id": img_id,
+                "split": img_primary_split[img_id],
+                "in_official_test": img_id in official_test_ids,
+                "has_polyp": has_polyp if polyp_obs else -1,
+                "has_abnormality": has_abnorm if abnorm_obs else -1,
+                "has_landmark": has_landmark if landmark_obs else -1,
+                "has_instrument": has_instr if instr_obs else -1,
+                "procedure_type": procedure_type,
+                "primary_class": infer_primary_class(pairs),
+                "n_atomic_pairs": len(pairs),
+                "observed_classes": sorted(obs_classes),
+            }
+        )
 
-    return pd.DataFrame(records)
+    out_df = pd.DataFrame(records)
+    assert len(out_df) == out_df["img_id"].nunique(), "image_context_gt must have exactly 1 row per img_id!"
+    return out_df
 
 
 def extract_atomic_canonical_df(df: pd.DataFrame, canonical_tag: str) -> pd.DataFrame:
@@ -678,7 +767,6 @@ def extract_atomic_canonical_df(df: pd.DataFrame, canonical_tag: str) -> pd.Data
     rows: list[dict[str, Any]] = []
     for entry in grouped.values():
         ans_list = entry["answers"]
-        # If an image has both positive labels and a stray 'none', keep only positive labels
         pos = [x for x in ans_list if x.lower() not in NEGATIVE_TOKENS]
         final_ans = "; ".join(pos if pos else ans_list)
         rows.append(
@@ -702,7 +790,6 @@ def build_eval_subset(val_df: pd.DataFrame, per_complexity: int = 100, seed: int
         sub = val_df[val_df["complexity"] == comp].copy()
         if sub.empty:
             continue
-        # Stratify lightly by primary question_class so rare classes (e.g. landmark_presence) are covered
         sub["_primary_qc"] = sub["question_class"].apply(lambda xs: xs[0] if len(xs) > 0 else "unknown")
         n_take = min(per_complexity, len(sub))
         grouped = sub.groupby("_primary_qc", group_keys=False)
@@ -771,7 +858,6 @@ def run_clean_and_context(cfg: dict[str, Any], work_dir: Path) -> dict[str, Any]
 
     typo_stats: Counter[str] = Counter()
 
-    # Apply cleaning policy ONLY to train_sub; NEVER modify/drop val_sub or test
     train_all_norm, flag_train = process_split(raw_train, "train_sub", cfg, typo_stats)
     policy = cfg["cleaning"].get("contradiction_policy", "drop")
     if policy == "drop":
@@ -793,28 +879,36 @@ def run_clean_and_context(cfg: dict[str, Any], work_dir: Path) -> dict[str, Any]
     val_df.to_parquet(proc_dir / "val.parquet", index=False)
     test_df.to_parquet(proc_dir / "test.parquet", index=False)
 
+    split_frames: dict[str, pd.DataFrame] = {"train_sub": train_all_norm, "val_sub": val_df, "test": test_df}
     disjoint_raw_path = proc_dir / "raw_test_disjoint.parquet"
     if disjoint_raw_path.exists():
         raw_disjoint = pd.read_parquet(disjoint_raw_path)
         disjoint_df, _ = process_split(raw_disjoint, "test_disjoint", cfg, Counter())
         disjoint_df.to_parquet(proc_dir / "test_disjoint.parquet", index=False)
+        split_frames["test_disjoint"] = disjoint_df
 
-    # Save flagged contradictions for paper error-analysis table
     flagged_all = pd.concat([flag_train, flag_val, flag_test], ignore_index=True)
     flagged_all.to_parquet(proc_dir / "flagged_contradictions.parquet", index=False)
 
-    # Dual-mode CANONICAL atomic datasets (from all normalized original pairs so no valid atomic fact is lost)
     canonical_tag = cfg["modes"]["canonical_tag"]
     atomic_train = extract_atomic_canonical_df(train_all_norm, canonical_tag)
     atomic_val = extract_atomic_canonical_df(val_df, canonical_tag)
     atomic_train.to_parquet(proc_dir / "atomic_train.parquet", index=False)
     atomic_val.to_parquet(proc_dir / "atomic_val.parquet", index=False)
 
-    # Build 5-dim image-level context ground truth from normalized original pairs
-    ctx_gt = build_image_context_gt({"train_sub": train_all_norm, "val_sub": val_df, "test": test_df})
+    manifest_path = proc_dir / "split_manifest.parquet"
+    split_manifest = pd.read_parquet(manifest_path) if manifest_path.exists() else None
+    host_qa_path = proc_dir / "host_qa.parquet"
+    host_qa_df = pd.read_parquet(host_qa_path) if host_qa_path.exists() else None
+
+    ctx_gt = build_image_context_gt(
+        split_frames,
+        split_manifest=split_manifest,
+        host_qa_df=host_qa_df,
+        cfg_clean=cfg.get("cleaning"),
+    )
     ctx_gt.to_parquet(proc_dir / "image_context_gt.parquet", index=False)
 
-    # Fixed stratified eval_subset_300 for chunk eval in Phase 2
     eval_300 = build_eval_subset(
         val_df,
         per_complexity=int(cfg["split"].get("eval_subset_per_complexity", 100)),
@@ -822,12 +916,7 @@ def run_clean_and_context(cfg: dict[str, Any], work_dir: Path) -> dict[str, Any]
     )
     eval_300.to_parquet(proc_dir / "eval_subset_300.parquet", index=False)
 
-    # Auto-discover full question_class inventory (fixes missing landmark_presence / landmark_location / finding_*)
-    qc_counts: dict[str, Counter[str]] = {
-        "train_sub": Counter(),
-        "val_sub": Counter(),
-        "test": Counter(),
-    }
+    qc_counts: dict[str, Counter[str]] = {"train_sub": Counter(), "val_sub": Counter(), "test": Counter()}
     for name, frame in [("train_sub", clean_train), ("val_sub", val_df), ("test", test_df)]:
         for qcs in frame["question_class"]:
             qc_counts[name].update(qcs)
@@ -841,7 +930,15 @@ def run_clean_and_context(cfg: dict[str, Any], work_dir: Path) -> dict[str, Any]
     }
     (proc_dir / "question_classes.json").write_text(json.dumps(qc_inventory, indent=2), encoding="utf-8")
 
-    # Summary audit report for paper & verification
+    tr_ctx = ctx_gt[ctx_gt["split"] == "train_sub"]
+    bin_cols = ["has_polyp", "has_abnormality", "has_landmark", "has_instrument"]
+    pos_rates_train, unobs_counts_train = {}, {}
+    if len(tr_ctx):
+        for col in bin_cols:
+            obs = tr_ctx[tr_ctx[col] >= 0][col]
+            pos_rates_train[col] = round(float(obs.mean()), 4) if len(obs) else 0.0
+            unobs_counts_train[col] = int((tr_ctx[col] == -1).sum())
+
     reason_counts = Counter(r for rs in flagged_all.get("contradiction_reasons", []) for r in rs)
     report = {
         "policy": cfg["cleaning"]["contradiction_policy"],
@@ -861,15 +958,13 @@ def run_clean_and_context(cfg: dict[str, Any], work_dir: Path) -> dict[str, Any]
             "eval_subset_300": len(eval_300),
         },
         "context_gt": {
-            "total_rows": len(ctx_gt),
+            "total_unique_images": len(ctx_gt),
+            "enriched_with_host_qa": host_qa_df is not None and not host_qa_df.empty,
             "by_split": ctx_gt.groupby("split").size().to_dict(),
-            "positive_rates_train": {
-                col: round(float(ctx_gt[ctx_gt["split"] == "train_sub"][col].mean()), 4)
-                for col in ["has_polyp", "has_abnormality", "has_landmark", "has_instrument"]
-            }
-            if (ctx_gt["split"] == "train_sub").any()
-            else {},
-            "procedure_dist_train": ctx_gt[ctx_gt["split"] == "train_sub"]["procedure_type"].value_counts().to_dict(),
+            "in_official_test_count": int(ctx_gt["in_official_test"].sum()),
+            "positive_rates_train_observed": pos_rates_train,
+            "unobserved_counts_train": unobs_counts_train,
+            "procedure_dist_train": tr_ctx["procedure_type"].value_counts().to_dict() if len(tr_ctx) else {},
         },
         "num_question_classes": len(all_classes),
         "question_classes": all_classes,
