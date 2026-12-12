@@ -1395,12 +1395,17 @@ def deduplicate_train_questions(
     deduplicate_exact: bool = True,
     max_exact_duplicates: int = 2,
 ) -> pd.DataFrame:
-    """Deduplicate exact (normalized_question, sorted_classes, complexity) pairs safely."""
+    """Deduplicate exact normalized questions with consistent majority-vote (classes, complexity).
+
+    Resolves both rare class conflicts and duplicate-class complexity conflicts in Kvasir-VQA-x1
+    (e.g., rows with original=['box_artifact_presence', 'polyp_type', 'polyp_type'] having C=3
+    versus C=2 for identical normalized text) so the Complexity head never receives contradictory
+    labels for the same question string.
+    """
     rows: list[dict[str, Any]] = []
-    # Track conflicting labels for identical question text and keep majority label set
     by_qkey: dict[str, Counter[tuple[str, ...]]] = {}
-    first_text: dict[str, str] = {}
-    qkey_counts: Counter[tuple[str, tuple[str, ...], int]] = Counter()
+    comp_by_qkey_cls: dict[tuple[str, tuple[str, ...]], Counter[int]] = {}
+    qkey_counts: Counter[tuple[str, tuple[str, ...]]] = Counter()
 
     for q, qcs, comp in zip(train_df["question"], train_df["question_class"], train_df["complexity"]):
         q_str = re.sub(r"\s+", " ", str(q).strip())
@@ -1408,22 +1413,34 @@ def deduplicate_train_questions(
         norm_cls = tuple(normalize_class_list(qcs, allowed))
         if not q_key or not norm_cls:
             continue
+        comp_int = int(max(1, min(3, int(comp))))
         by_qkey.setdefault(q_key, Counter())[norm_cls] += 1
-        first_text.setdefault(q_key, q_str)
+        comp_by_qkey_cls.setdefault((q_key, norm_cls), Counter())[comp_int] += 1
+
+    # Resolve one deterministic majority (classes, complexity) per normalized question key
+    resolved_label: dict[str, tuple[tuple[str, ...], int]] = {}
+    for q_key, cls_counter in by_qkey.items():
+        maj_cls = sorted(cls_counter.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+        comp_counter = comp_by_qkey_cls[(q_key, maj_cls)]
+        expected_c = min(3, len(maj_cls))
+        # Prefer highest frequency; tie-break toward len(maj_cls) so C2/C3 ties resolve cleanly
+        maj_comp = sorted(
+            comp_counter.items(),
+            key=lambda kv: (-kv[1], abs(kv[0] - expected_c), kv[0]),
+        )[0][0]
+        resolved_label[q_key] = (maj_cls, maj_comp)
 
     cap = 1 if deduplicate_exact else max(1, int(max_exact_duplicates))
     for q, qcs, comp in zip(train_df["question"], train_df["question_class"], train_df["complexity"]):
         q_str = re.sub(r"\s+", " ", str(q).strip())
         q_key = normalize_question_key(q_str)
         norm_cls = tuple(normalize_class_list(qcs, allowed))
-        if not q_key or not norm_cls:
+        if not q_key or not norm_cls or q_key not in resolved_label:
             continue
-        # Resolve rare annotation conflicts on identical strings via majority vote
-        maj_cls = by_qkey[q_key].most_common(1)[0][0]
+        maj_cls, maj_comp = resolved_label[q_key]
         if norm_cls != maj_cls:
             continue
-        comp_int = int(max(1, min(3, int(comp))))
-        dedup_key = (q_key, maj_cls, comp_int)
+        dedup_key = (q_key, maj_cls)
         if qkey_counts[dedup_key] >= cap:
             continue
         qkey_counts[dedup_key] += 1
@@ -1431,13 +1448,97 @@ def deduplicate_train_questions(
             {
                 "question": q_str,
                 "question_class": list(maj_cls),
-                "complexity": comp_int,
+                "complexity": maj_comp,
                 "source": "kvasir_natural",
                 "trap_category": "base_kvasir",
                 "sample_weight": 1.0,
             }
         )
     return pd.DataFrame(rows)
+
+
+def _save_soft_cache(cache_path: Path, cache: dict[str, list[float]], classes_sig: str) -> None:
+    """Persist raw Teacher soft probabilities keyed by normalized question string."""
+    if not cache:
+        return
+    tmp_path = cache_path.with_suffix(".tmp.parquet")
+    df = pd.DataFrame(
+        [
+            {"q_key": k, "classes_sig": classes_sig, "raw_probs_json": json.dumps([round(float(x), 5) for x in v])}
+            for k, v in cache.items()
+        ]
+    )
+    df.to_parquet(tmp_path, index=False)
+    tmp_path.replace(cache_path)
+
+
+def _load_soft_cache(cache_path: Path, num_classes: int, classes_sig: str) -> dict[str, list[float]]:
+    """Load cached raw Teacher soft probabilities matching the active question_classes inventory."""
+    if not cache_path.exists():
+        return {}
+    try:
+        df = pd.read_parquet(cache_path)
+    except Exception:
+        return {}
+    cache: dict[str, list[float]] = {}
+    has_sig = "classes_sig" in df.columns
+    for row in df.to_dict(orient="records"):
+        if has_sig and str(row.get("classes_sig", "")) != classes_sig:
+            continue
+        q_key = str(row.get("q_key", "")).strip()
+        raw_js = str(row.get("raw_probs_json", "")).strip()
+        if not q_key or not raw_js:
+            continue
+        try:
+            vec = json.loads(raw_js)
+            if isinstance(vec, list) and len(vec) == num_classes:
+                cache[q_key] = [float(x) for x in vec]
+        except json.JSONDecodeError:
+            continue
+    return cache
+
+
+def score_questions_resumable(
+    questions: list[str],
+    classes: list[str],
+    cache_path: Path,
+    get_teacher: Any,
+    probe_temperature: float = 1.5,
+    checkpoint_every: int = 500,
+) -> tuple[np.ndarray, dict[str, int]]:
+    """Score questions with Teacher LLM using persistent chunked parquet caching for resume safety."""
+    num_classes = len(classes)
+    if not questions:
+        return np.zeros((0, num_classes), dtype=np.float32), {"cache_hits": 0, "newly_scored": 0}
+
+    classes_sig = "|".join(classes)
+    cache = _load_soft_cache(cache_path, num_classes=num_classes, classes_sig=classes_sig)
+
+    q_keys = [normalize_question_key(q) for q in questions]
+    missing_unique: list[tuple[str, str]] = []
+    seen_missing: set[str] = set()
+    for q, k in zip(questions, q_keys):
+        if k not in cache and k not in seen_missing:
+            seen_missing.add(k)
+            missing_unique.append((k, q))
+
+    cache_hits = len(questions) - sum(1 for k in q_keys if k not in cache)
+    newly_scored = 0
+
+    if missing_unique:
+        teacher = get_teacher()
+        step = max(1, int(checkpoint_every))
+        for start in range(0, len(missing_unique), step):
+            chunk = missing_unique[start : start + step]
+            chunk_qs = [q for _, q in chunk]
+            chunk_probs = teacher.score_questions(chunk_qs, classes, probe_temperature=probe_temperature)
+            for (k, _), prob_row in zip(chunk, chunk_probs):
+                cache[k] = [float(x) for x in prob_row]
+                newly_scored += 1
+            _save_soft_cache(cache_path, cache, classes_sig)
+
+    out = np.stack([np.asarray(cache[k], dtype=np.float32) for k in q_keys], axis=0)
+    return out, {"cache_hits": int(cache_hits), "newly_scored": int(newly_scored)}
 
 
 def run_gen_paraphrase_kd(
@@ -1447,6 +1548,7 @@ def run_gen_paraphrase_kd(
     backend_override: str | None = None,
     max_hard_negatives_override: int | None = None,
     max_score_train_override: int | None = None,
+    teacher_override: Any | None = None,
 ) -> dict[str, Any]:
     """Execute Step 1.1 end-to-end and write router KD datasets & audit report."""
     out_dir = work_dir / cfg["paths"]["router_data_dir"]
@@ -1466,7 +1568,7 @@ def run_gen_paraphrase_kd(
     test_path = phase0_dir / "test.parquet"
     test_df = pd.read_parquet(test_path) if test_path.exists() else pd.DataFrame()
 
-    # Build forbidden keys from val & test so synthetic train paraphrases NEVER leak eval questions
+    # Build forbidden keys from val & test (note: test_disjoint is a strict subset of test)
     eval_forbidden: set[str] = {normalize_question_key(q) for q in val_df["question"]}
     if not test_df.empty:
         eval_forbidden |= {normalize_question_key(q) for q in test_df["question"]}
@@ -1486,8 +1588,11 @@ def run_gen_paraphrase_kd(
     adv_keys = {normalize_question_key(q) for q in adv_df["question"]}
     all_forbidden_for_train = eval_forbidden | adv_keys
 
-    # 3. Generate Hard-Negative Paraphrases (Deterministic Seeds + Teacher LLM)
+    # 3. Generate Hard-Negative Paraphrases (Deterministic Seeds + Resumable Teacher LLM)
     backend = str(backend_override or cfg["teacher"].get("backend", "hf_local")).lower()
+    if backend not in {"hf_local", "openai_compat", "template_only"}:
+        raise ValueError(f"Unsupported teacher backend: {backend!r}")
+
     gen_cfg = cfg["teacher"]["generation"]
     target_hn = int(
         max_hard_negatives_override
@@ -1512,29 +1617,60 @@ def run_gen_paraphrase_kd(
             seen_hn_keys.add(k)
             hard_neg_rows.append(r)
 
-    teacher_obj: Any = None
-    if backend == "hf_local":
-        teacher_obj = LocalHFTeacher(cfg["teacher"]["hf_local"])
-    elif backend == "openai_compat":
-        teacher_obj = OpenAICompatTeacher(cfg["teacher"]["openai_compat"])
-    elif backend != "template_only":
-        raise ValueError(f"Unsupported teacher backend: {backend!r}")
+    # Lazy Teacher loader so reruns with full cache never waste time/VRAM reloading Qwen2.5
+    teacher_holder: list[Any] = [teacher_override]
 
-    # Resume partial Teacher paraphrases if present
+    def _get_teacher() -> Any:
+        if teacher_holder[0] is not None:
+            return teacher_holder[0]
+        if backend == "hf_local":
+            teacher_holder[0] = LocalHFTeacher(cfg["teacher"]["hf_local"])
+        elif backend == "openai_compat":
+            teacher_holder[0] = OpenAICompatTeacher(cfg["teacher"]["openai_compat"])
+        return teacher_holder[0]
+
+    has_teacher_backend = teacher_override is not None or backend in {"hf_local", "openai_compat"}
+
+    # Resume from previously completed OR partial hard-negative paraphrases if present
+    final_hn_path = out_dir / "hard_neg_paraphrases.parquet"
     partial_path = out_dir / "hard_neg_paraphrases.partial.parquet"
-    if teacher_obj is not None and partial_path.exists():
-        prev_df = pd.read_parquet(partial_path)
-        for r in prev_df.to_dict(orient="records"):
-            k = normalize_question_key(r["question"])
-            if k and k not in seen_hn_keys and k not in all_forbidden_for_train:
+    resumed_from: list[str] = []
+    if has_teacher_backend:
+        for cand_path in (final_hn_path, partial_path):
+            if not cand_path.exists():
+                continue
+            prev_df = pd.read_parquet(cand_path)
+            added_prev = 0
+            for r in prev_df.to_dict(orient="records"):
+                if len(hard_neg_rows) >= target_hn:
+                    break
+                q_str = re.sub(r"\s+", " ", str(r.get("question", "")).strip())
+                k = normalize_question_key(q_str)
+                if not k or k in seen_hn_keys or k in all_forbidden_for_train:
+                    continue
+                norm_cls = normalize_class_list(r.get("question_class"), allowed)
+                if not norm_cls:
+                    continue
                 seen_hn_keys.add(k)
-                r["question_class"] = normalize_class_list(r["question_class"], allowed)
-                if r["question_class"]:
-                    hard_neg_rows.append(r)
-        print(f"[INFO] Resumed {len(hard_neg_rows)} cached hard-negative paraphrases from {partial_path.name}")
+                hard_neg_rows.append(
+                    {
+                        "question": q_str,
+                        "question_class": norm_cls,
+                        "complexity": min(3, max(1, int(r.get("complexity", len(norm_cls))))),
+                        "trap_category": str(r.get("trap_category", "teacher_resumed")),
+                        "source": str(r.get("source", "teacher_hard_neg")),
+                    }
+                )
+                added_prev += 1
+            if added_prev > 0:
+                resumed_from.append(f"{cand_path.name}(+{added_prev})")
+        if resumed_from:
+            print(f"[INFO] Resumed hard-negative paraphrases ({len(hard_neg_rows)}/{target_hn}) from {', '.join(resumed_from)}")
 
+    ckpt_every = int(cfg["teacher"]["soft_labeling"].get("checkpoint_every", 500))
     remaining_needed = max(0, target_hn - len(hard_neg_rows))
-    if teacher_obj is not None and remaining_needed > 0:
+    if has_teacher_backend and remaining_needed > 0:
+        teacher_obj = _get_teacher()
         plan = build_teacher_generation_plan(
             classes=classes,
             train_df=clean_train,
@@ -1548,7 +1684,6 @@ def run_gen_paraphrase_kd(
             if backend == "hf_local"
             else int(cfg["teacher"]["openai_compat"].get("max_concurrency", 4))
         )
-        ckpt_every = int(cfg["teacher"]["soft_labeling"].get("checkpoint_every", 500))
         last_ckpt_n = len(hard_neg_rows)
 
         pbar = tqdm(total=target_hn, initial=len(hard_neg_rows), desc="Teacher LLM hard-negative generation")
@@ -1590,6 +1725,9 @@ def run_gen_paraphrase_kd(
                 pd.DataFrame(hard_neg_rows).to_parquet(partial_path, index=False)
                 last_ckpt_n = len(hard_neg_rows)
         pbar.close()
+        # Flush generated paraphrases immediately so soft-logit interruption never loses generation work
+        if hard_neg_rows:
+            pd.DataFrame(hard_neg_rows).to_parquet(partial_path, index=False)
 
     hn_weight = float(cfg["data"].get("hard_neg_sample_weight", 2.0))
     hn_df = pd.DataFrame(hard_neg_rows)
@@ -1640,12 +1778,13 @@ def run_gen_paraphrase_kd(
                 )
     atomic_df = pd.DataFrame(atomic_rows) if atomic_rows else pd.DataFrame(columns=base_train_df.columns)
 
-    # 5. Teacher LLM Soft Probability Extraction + GT-Verified Protective Blending
+    # 5. Teacher LLM Soft Probability Extraction (Resumable Cache) + GT-Verified Protective Blending
     soft_cfg = cfg["teacher"]["soft_labeling"]
-    soft_enabled = bool(soft_cfg.get("enabled", True)) and teacher_obj is not None
+    soft_enabled = bool(soft_cfg.get("enabled", True)) and has_teacher_backend
     probe_temp = float(soft_cfg.get("probe_temperature", 1.5))
     prot_eps = float(soft_cfg.get("protective_blend_eps", 0.15))
     clip_eps = float(soft_cfg.get("prob_clip_eps", 0.01))
+    soft_cache_path = out_dir / "teacher_soft_cache.parquet"
 
     def _multihot_matrix(frame: pd.DataFrame) -> np.ndarray:
         mat = np.zeros((len(frame), num_classes), dtype=np.float32)
@@ -1667,16 +1806,23 @@ def run_gen_paraphrase_kd(
             frame["soft_probs_json"] = pd.Series(dtype=str)
 
     if soft_enabled:
-        # 5a. Score hard-negative paraphrases
+        # 5a. Score hard-negative paraphrases (resumable via teacher_soft_cache.parquet)
         if bool(soft_cfg.get("score_hard_negatives", True)) and len(hn_df) > 0:
-            raw_hn = teacher_obj.score_questions(hn_df["question"].tolist(), classes, probe_temperature=probe_temp)
+            raw_hn, hn_cache_stats = score_questions_resumable(
+                hn_df["question"].tolist(),
+                classes=classes,
+                cache_path=soft_cache_path,
+                get_teacher=_get_teacher,
+                probe_temperature=probe_temp,
+                checkpoint_every=ckpt_every,
+            )
             gt_hn = _multihot_matrix(hn_df)
             blended_hn, hn_stats = apply_gt_verified_blending(raw_hn, gt_hn, protective_eps=prot_eps, clip_eps=clip_eps)
             hn_df["has_teacher_soft"] = True
             hn_df["soft_probs_json"] = [json.dumps([round(float(x), 5) for x in row]) for row in blended_hn]
-            teacher_score_stats["hard_negatives"] = hn_stats
+            teacher_score_stats["hard_negatives"] = {**hn_stats, **hn_cache_stats}
 
-        # 5b. Score hardest/stratified unique Kvasir train_sub questions
+        # 5b. Score hardest/stratified unique Kvasir train_sub questions (resumable)
         max_tr_score = int(
             max_score_train_override
             if max_score_train_override is not None
@@ -1685,14 +1831,21 @@ def run_gen_paraphrase_kd(
         pick_idx = select_hard_train_indices_for_scoring(base_train_df, classes, max_samples=max_tr_score, seed=seed)
         if pick_idx:
             sub_tr = base_train_df.loc[pick_idx]
-            raw_tr = teacher_obj.score_questions(sub_tr["question"].tolist(), classes, probe_temperature=probe_temp)
+            raw_tr, tr_cache_stats = score_questions_resumable(
+                sub_tr["question"].tolist(),
+                classes=classes,
+                cache_path=soft_cache_path,
+                get_teacher=_get_teacher,
+                probe_temperature=probe_temp,
+                checkpoint_every=ckpt_every,
+            )
             gt_tr = _multihot_matrix(sub_tr)
             blended_tr, tr_stats = apply_gt_verified_blending(raw_tr, gt_tr, protective_eps=prot_eps, clip_eps=clip_eps)
             base_train_df.loc[pick_idx, "has_teacher_soft"] = True
             base_train_df.loc[pick_idx, "soft_probs_json"] = [
                 json.dumps([round(float(x), 5) for x in row]) for row in blended_tr
             ]
-            teacher_score_stats["kvasir_train_scored"] = {"count": len(pick_idx), **tr_stats}
+            teacher_score_stats["kvasir_train_scored"] = {"count": len(pick_idx), **tr_stats, **tr_cache_stats}
     elif backend == "template_only":
         # Lightweight GT-smoothed soft targets ONLY on hard-negative rows for offline CI/unit tests
         if len(hn_df) > 0:
@@ -1703,8 +1856,8 @@ def run_gen_paraphrase_kd(
             teacher_score_stats["note"] = "template_only mode uses mild GT-smoothed soft targets on seed traps."
 
     # Release Teacher LLM VRAM immediately once offline generation & soft-logit scoring complete
-    if teacher_obj is not None:
-        del teacher_obj
+    if teacher_holder[0] is not None and teacher_override is None:
+        teacher_holder[0] = None
         gc.collect()
         try:
             import torch as _torch
@@ -1715,7 +1868,7 @@ def run_gen_paraphrase_kd(
             pass
 
     # Save hard-negative table standalone for inspection / ablation
-    hn_df.to_parquet(out_dir / "hard_neg_paraphrases.parquet", index=False)
+    hn_df.to_parquet(final_hn_path, index=False)
     if partial_path.exists():
         partial_path.unlink()
 

@@ -22,9 +22,11 @@ from transformers import DebertaV2Config, PreTrainedTokenizerFast
 from src.router.gen_paraphrase_kd import (
     apply_gt_verified_blending,
     build_adversarial_routing_test_set,
+    deduplicate_train_questions,
     normalize_question_key,
     parse_json_question_list,
     run_gen_paraphrase_kd,
+    score_questions_resumable,
     validate_generated_paraphrase,
 )
 from src.router.infer_router import NeuralRouter, V7RegexRouter
@@ -231,8 +233,93 @@ def test_adversarial_test_set_and_threshold_tuner() -> None:
     assert 0.25 <= tuned["cls_b"] <= 0.85
 
 
+def test_deduplicate_resolves_complexity_conflicts() -> None:
+    """Identical question text with C2 vs C3 (duplicate class in original) resolves to 1 consistent complexity."""
+    df = pd.DataFrame(
+        [
+            {
+                "question": "Is there a green/black box artefact and what type of polyp is present?",
+                "question_class": ["box_artifact_presence", "polyp_type", "polyp_type"],
+                "complexity": 3,
+            },
+            {
+                "question": "Is there a green/black box artefact and what type of polyp is present?",
+                "question_class": ["box_artifact_presence", "polyp_type"],
+                "complexity": 2,
+            },
+            {
+                "question": "Is there a green/black box artefact and what type of polyp is present?",
+                "question_class": ["box_artifact_presence", "polyp_type"],
+                "complexity": 2,
+            },
+            {
+                "question": "Tie question for complexity check?",
+                "question_class": ["text_presence", "polyp_size", "polyp_size"],
+                "complexity": 3,
+            },
+            {
+                "question": "Tie question for complexity check?",
+                "question_class": ["text_presence", "polyp_size"],
+                "complexity": 2,
+            },
+        ]
+    )
+    out = deduplicate_train_questions(df, allowed=set(TEST_CLASSES), deduplicate_exact=True)
+    assert len(out) == 2
+    by_q = {r["question"]: r["complexity"] for r in out.to_dict(orient="records")}
+    assert by_q["Is there a green/black box artefact and what type of polyp is present?"] == 2
+    # Equal tie between C2 and C3 for a 2-class question resolves cleanly to len(maj_cls)=2
+    assert by_q["Tie question for complexity check?"] == 2
+
+
+def test_resumable_soft_logit_cache() -> None:
+    """score_questions_resumable persists chunked raw probabilities and skips cached questions without loading Teacher."""
+    classes = ["procedure_type", "polyp_removal_status", "landmark_presence"]
+
+    class _CountingTeacher:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def score_questions(self, questions: list[str], cls_list: list[str], probe_temperature: float = 1.5) -> np.ndarray:
+            self.calls.append(list(questions))
+            return np.full((len(questions), len(cls_list)), 0.77, dtype=np.float32)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cache_path = Path(tmp) / "teacher_soft_cache.parquet"
+        mock_teacher = _CountingTeacher()
+
+        # Run 1: 4 questions with checkpoint_every=2 -> 2 chunks written to cache
+        qs1 = ["Question A?", "Question B?", "Question C?", "Question D?"]
+        p1, st1 = score_questions_resumable(
+            qs1, classes, cache_path, get_teacher=lambda: mock_teacher, checkpoint_every=2
+        )
+        assert p1.shape == (4, 3)
+        assert st1 == {"cache_hits": 0, "newly_scored": 4}
+        assert len(mock_teacher.calls) == 2
+        assert cache_path.exists()
+
+        # Run 2: 2 cached + 1 new -> only the 1 new question is scored
+        qs2 = ["Question A?", "Question C?", "Question E?"]
+        p2, st2 = score_questions_resumable(
+            qs2, classes, cache_path, get_teacher=lambda: mock_teacher, checkpoint_every=2
+        )
+        assert p2.shape == (3, 3)
+        assert st2 == {"cache_hits": 2, "newly_scored": 1}
+        assert mock_teacher.calls[-1] == ["Question E?"]
+
+        # Run 3: 100% cached -> get_teacher() is NEVER even invoked!
+        def _fail_if_called() -> None:
+            raise AssertionError("get_teacher should not be called when all questions are cached!")
+
+        p3, st3 = score_questions_resumable(
+            ["Question A?", "Question E?"], classes, cache_path, get_teacher=_fail_if_called, checkpoint_every=2
+        )
+        assert p3.shape == (2, 3)
+        assert st3 == {"cache_hits": 2, "newly_scored": 0}
+
+
 def test_end_to_end_phase1_offline_pipeline() -> None:
-    """Full end-to-end Phase 1 test: Step 1.1 (template_only) -> Step 1.2 (mini train) -> NeuralRouter API."""
+    """Full end-to-end Phase 1 test: Step 1.1 (template_only) -> Step 1.2 (mini train + test_disjoint) -> NeuralRouter."""
     cfg = yaml.safe_load(Path("configs/router_kd.yaml").read_text(encoding="utf-8"))
     cfg["data"]["min_class_count_upsample"] = 4
     cfg["data"]["atomic_canonical_upsample"] = 2
@@ -248,7 +335,7 @@ def test_end_to_end_phase1_offline_pipeline() -> None:
         work_dir = root / "phase1_work"
         phase0_dir.mkdir(parents=True)
 
-        # Write synthetic Phase 0 processed artifacts
+        # Write synthetic Phase 0 v2 processed artifacts (including test_disjoint.parquet)
         qc_meta = {
             "num_classes": len(TEST_CLASSES),
             "classes": TEST_CLASSES,
@@ -271,12 +358,19 @@ def test_end_to_end_phase1_offline_pipeline() -> None:
             {"img_id": "v3", "complexity": 2, "question": "What procedure was performed and how many instruments are seen?", "answer": "Colonoscopy, 1.", "question_class": ["procedure_type", "instrument_count"]},
             {"img_id": "v4", "complexity": 3, "question": "State polyp size, polyp count, and abnormality location.", "answer": "5-10mm, 1, center.", "question_class": ["polyp_size", "polyp_count", "abnormality_location"]},
         ]
+        test_disjoint_rows = [
+            {"img_id": "td1", "complexity": 1, "question": "Is any anatomical landmark visible in this unseen image?", "answer": "Cecum.", "question_class": ["landmark_presence"]},
+            {"img_id": "td2", "complexity": 2, "question": "Which procedure was performed and is text visible?", "answer": "Colonoscopy, no.", "question_class": ["procedure_type", "text_presence"]},
+            {"img_id": "td3", "complexity": 3, "question": "Report polyp type, polyp size, and instrument count.", "answer": "Paris Is, 5-10mm, 0.", "question_class": ["polyp_type", "polyp_size", "instrument_count"]},
+        ]
         atomic_rows = [
             {"img_id": "i1", "complexity": 1, "question": "What type of procedure is the image taken from?", "answer": "colonoscopy", "question_class": ["procedure_type"]},
             {"img_id": "i4", "complexity": 1, "question": "Are there any anatomical landmarks in the image?", "answer": "z-line", "question_class": ["landmark_presence"]},
         ]
         pd.DataFrame(train_rows).to_parquet(phase0_dir / "clean_train.parquet", index=False)
         pd.DataFrame(val_rows).to_parquet(phase0_dir / "val.parquet", index=False)
+        pd.DataFrame(test_disjoint_rows).to_parquet(phase0_dir / "test.parquet", index=False)
+        pd.DataFrame(test_disjoint_rows).to_parquet(phase0_dir / "test_disjoint.parquet", index=False)
         pd.DataFrame(atomic_rows).to_parquet(phase0_dir / "atomic_train.parquet", index=False)
         pd.DataFrame(atomic_rows).to_parquet(phase0_dir / "atomic_val.parquet", index=False)
 
@@ -297,10 +391,13 @@ def test_end_to_end_phase1_offline_pipeline() -> None:
         tr_df = pd.read_parquet(work_dir / "router_data/router_train_kd.parquet")
         adv_df = pd.read_parquet(work_dir / "router_data/adversarial_routing_test.parquet")
         enc_cfg, tiny_tok = _make_offline_tiny_encoder_and_tokenizer(
-            tr_df["question"].tolist() + [r["question"] for r in val_rows] + adv_df["question"].tolist()
+            tr_df["question"].tolist()
+            + [r["question"] for r in val_rows]
+            + [r["question"] for r in test_disjoint_rows]
+            + adv_df["question"].tolist()
         )
 
-        # Step 1.2: Full training + threshold tuning + V7 baseline comparison + latency benchmark
+        # Step 1.2: Full training + threshold tuning + read-only test_disjoint + V7 comparison + latency
         eval_report = run_train_router_kd(
             cfg,
             phase0_dir=phase0_dir,
@@ -318,6 +415,11 @@ def test_end_to_end_phase1_offline_pipeline() -> None:
         assert (last_dir / "router_weights.pt").exists()
         assert eval_report["nan_skipped_steps"] == 0
         assert "single_query_b1" in eval_report["latency_benchmark"]
+        # Verify Phase 0 v2 read-only test_disjoint evaluation was populated
+        assert eval_report["eval_test_disjoint_student"]["num_samples"] == 3
+        assert eval_report["eval_test_disjoint_v7_regex"]["num_samples"] == 3
+        assert "test_disjoint_deberta_student" in eval_report["comparison_summary"]
+        assert "test_disjoint_v7_regex" in eval_report["comparison_summary"]
 
         # Verify offline reload & NeuralRouter inference API
         router = NeuralRouter(best_dir, device="cpu")
@@ -344,5 +446,7 @@ if __name__ == "__main__":
     test_json_parser_and_paraphrase_validator()
     test_v7_regex_router_reproduces_documented_paper275_bugs()
     test_adversarial_test_set_and_threshold_tuner()
+    test_deduplicate_resolves_complexity_conflicts()
+    test_resumable_soft_logit_cache()
     test_end_to_end_phase1_offline_pipeline()
     print("ALL PHASE 1 TESTS PASSED!")

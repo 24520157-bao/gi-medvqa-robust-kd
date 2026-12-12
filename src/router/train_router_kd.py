@@ -398,6 +398,9 @@ def run_train_router_kd(
     val_df = pd.read_parquet(phase0_dir / "val.parquet")
     atomic_val_path = phase0_dir / "atomic_val.parquet"
     atomic_val_df = pd.read_parquet(atomic_val_path) if atomic_val_path.exists() else pd.DataFrame()
+    # Read-only Phase 0 v2 strict unseen-image holdout (NEVER used for training, model selection, or threshold tuning)
+    test_disjoint_path = phase0_dir / "test_disjoint.parquet"
+    test_disjoint_df = pd.read_parquet(test_disjoint_path) if test_disjoint_path.exists() else pd.DataFrame()
     adv_path = data_dir / "adversarial_routing_test.parquet"
     adv_df = pd.read_parquet(adv_path) if adv_path.exists() else pd.DataFrame()
 
@@ -427,7 +430,8 @@ def run_train_router_kd(
     )
     print(
         f"[Phase 1.2] Train={len(train_df):,} (soft={int(train_df.get('has_teacher_soft', pd.Series([False])).sum()):,}) | "
-        f"Val={len(val_df):,} (unseen_q={len(val_unseen_df):,}) | Adv={len(adv_df):,}"
+        f"Val={len(val_df):,} (unseen_q={len(val_unseen_df):,}) | "
+        f"TestDisjoint={len(test_disjoint_df):,} | Adv={len(adv_df):,}"
     )
 
     # 3. DataLoaders
@@ -441,6 +445,7 @@ def run_train_router_kd(
     val_ds = RouterKDDataset(val_df, classes)
     val_unseen_ds = RouterKDDataset(val_unseen_df, classes) if len(val_unseen_df) else None
     atomic_val_ds = RouterKDDataset(atomic_val_df, classes) if len(atomic_val_df) else None
+    test_disjoint_ds = RouterKDDataset(test_disjoint_df, classes) if len(test_disjoint_df) else None
     adv_ds = RouterKDDataset(adv_df, classes) if len(adv_df) else None
 
     train_loader = DataLoader(
@@ -460,6 +465,11 @@ def run_train_router_kd(
     atomic_val_loader = (
         DataLoader(atomic_val_ds, batch_size=eval_bsz, shuffle=False, collate_fn=collator, num_workers=num_workers)
         if atomic_val_ds is not None
+        else None
+    )
+    test_disjoint_loader = (
+        DataLoader(test_disjoint_ds, batch_size=eval_bsz, shuffle=False, collate_fn=collator, num_workers=num_workers)
+        if test_disjoint_ds is not None
         else None
     )
     adv_loader = (
@@ -710,10 +720,20 @@ def run_train_router_kd(
 
     adv_student_eval: dict[str, Any] = {}
     adv_v7_eval: dict[str, Any] = {}
+    test_disjoint_student_eval: dict[str, Any] = {}
+    test_disjoint_v7_eval: dict[str, Any] = {}
     v7_router = V7RegexRouter(known_classes=classes)
 
     val_v7_y, val_v7_c = v7_router.predict_batch(val_df["question"].tolist(), classes)
     val_v7_eval = evaluate_binary_predictions(vy_true, val_v7_y, vc_true, val_v7_c, classes)
+
+    if test_disjoint_loader is not None:
+        tdy_t, tdy_p, tdc_t, tdc_p = predict_model_on_loader(best_model, test_disjoint_loader, device, amp_dtype)
+        test_disjoint_student_eval = evaluate_binary_predictions(
+            tdy_t, probs_to_binary_preds(tdy_p, thr_vec), tdc_t, np.argmax(tdc_p, axis=1) + 1, classes
+        )
+        td_v7_y, td_v7_c = v7_router.predict_batch(test_disjoint_df["question"].tolist(), classes)
+        test_disjoint_v7_eval = evaluate_binary_predictions(tdy_t, td_v7_y, tdc_t, td_v7_c, classes)
 
     if adv_loader is not None:
         ay_t, ay_p, ac_t, ac_p = predict_model_on_loader(best_model, adv_loader, device, amp_dtype)
@@ -747,6 +767,40 @@ def run_train_router_kd(
         ),
     }
 
+    comparison_summary: dict[str, Any] = {
+        "val_v7_regex": {
+            "macro_f1": val_v7_eval["macro_f1"],
+            "subset_exact_match": val_v7_eval["subset_exact_match"],
+            "complexity_accuracy": val_v7_eval["complexity_accuracy"],
+        },
+        "val_deberta_student": {
+            "macro_f1": val_tuned_eval["macro_f1"],
+            "subset_exact_match": val_tuned_eval["subset_exact_match"],
+            "complexity_accuracy": val_tuned_eval["complexity_accuracy"],
+        },
+        "adv_v7_regex": {
+            "macro_f1": adv_v7_eval.get("macro_f1"),
+            "subset_exact_match": adv_v7_eval.get("subset_exact_match"),
+            "branch_ordering_error_rate_pct": adv_v7_eval.get("branch_ordering_error_rate_pct"),
+        },
+        "adv_deberta_student": {
+            "macro_f1": adv_student_eval.get("macro_f1"),
+            "subset_exact_match": adv_student_eval.get("subset_exact_match"),
+            "branch_ordering_error_rate_pct": adv_student_eval.get("branch_ordering_error_rate_pct"),
+        },
+    }
+    if test_disjoint_student_eval:
+        comparison_summary["test_disjoint_v7_regex"] = {
+            "macro_f1": test_disjoint_v7_eval["macro_f1"],
+            "subset_exact_match": test_disjoint_v7_eval["subset_exact_match"],
+            "complexity_accuracy": test_disjoint_v7_eval["complexity_accuracy"],
+        }
+        comparison_summary["test_disjoint_deberta_student"] = {
+            "macro_f1": test_disjoint_student_eval["macro_f1"],
+            "subset_exact_match": test_disjoint_student_eval["subset_exact_match"],
+            "complexity_accuracy": test_disjoint_student_eval["complexity_accuracy"],
+        }
+
     report = {
         "model_name": model_name,
         "num_parameters": int(n_params),
@@ -759,31 +813,12 @@ def run_train_router_kd(
         "tuned_thresholds": tuned_thresholds,
         "training_history": history,
         "targets_status": targets_status,
-        "comparison_summary": {
-            "val_v7_regex": {
-                "macro_f1": val_v7_eval["macro_f1"],
-                "subset_exact_match": val_v7_eval["subset_exact_match"],
-                "complexity_accuracy": val_v7_eval["complexity_accuracy"],
-            },
-            "val_deberta_student": {
-                "macro_f1": val_tuned_eval["macro_f1"],
-                "subset_exact_match": val_tuned_eval["subset_exact_match"],
-                "complexity_accuracy": val_tuned_eval["complexity_accuracy"],
-            },
-            "adv_v7_regex": {
-                "macro_f1": adv_v7_eval.get("macro_f1"),
-                "subset_exact_match": adv_v7_eval.get("subset_exact_match"),
-                "branch_ordering_error_rate_pct": adv_v7_eval.get("branch_ordering_error_rate_pct"),
-            },
-            "adv_deberta_student": {
-                "macro_f1": adv_student_eval.get("macro_f1"),
-                "subset_exact_match": adv_student_eval.get("subset_exact_match"),
-                "branch_ordering_error_rate_pct": adv_student_eval.get("branch_ordering_error_rate_pct"),
-            },
-        },
+        "comparison_summary": comparison_summary,
         "eval_val_tuned": val_tuned_eval,
         "eval_val_unseen_questions": val_unseen_eval,
         "eval_atomic_val": atomic_val_eval,
+        "eval_test_disjoint_student": test_disjoint_student_eval,
+        "eval_test_disjoint_v7_regex": test_disjoint_v7_eval,
         "eval_adversarial_student": adv_student_eval,
         "eval_adversarial_v7_regex": adv_v7_eval,
         "eval_val_v7_regex": val_v7_eval,
